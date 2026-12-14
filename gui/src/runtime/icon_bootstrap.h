@@ -3,13 +3,10 @@
 
 #include <string>
 
-struct SDL_Window;
-
 namespace mtcad {
 namespace runtime {
 
 std::string ResolveIconPath(const char* icon_name);
-void TrySetSdlWindowIcon(SDL_Window* window);
 
 } // namespace runtime
 } // namespace mtcad

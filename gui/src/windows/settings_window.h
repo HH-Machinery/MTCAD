@@ -1,7 +1,7 @@
 #ifndef MTCAD_GUI_WINDOWS_SETTINGS_WINDOW_H
 #define MTCAD_GUI_WINDOWS_SETTINGS_WINDOW_H
 
-#include "../managers/shortcut_manager.h"
+#include "imcore/shortcut_manager.h"
 
 #include "imgui.h"
 #include "imgui_toggle.h"

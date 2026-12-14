@@ -1,6 +1,6 @@
 #include "toolbar_window.h"
 
-#include "../managers/icon_manager.h"
+#include "imcore/icon_manager.h"
 
 #include <algorithm>
 #include <cstring>

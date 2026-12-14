@@ -7,8 +7,8 @@
 #include <SDL3/SDL.h>
 
 #include "../managers/path_manager.h"
-#include "../managers/shortcut_manager.h"
-#include "../managers/theme_manager.h"
+#include "imcore/shortcut_manager.h"
+#include "imcore/theme_manager.h"
 
 namespace {
 

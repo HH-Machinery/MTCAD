@@ -6,13 +6,21 @@ else()
     set(MTCAD_SDL3_TARGET SDL3::SDL3)
 endif()
 
-add_library(mtcad_imgui STATIC
-    ${MTCAD_IMGUI_DIR}/imgui.cpp
-    ${MTCAD_IMGUI_DIR}/imgui_draw.cpp
-    ${MTCAD_IMGUI_DIR}/imgui_tables.cpp
-    ${MTCAD_IMGUI_DIR}/imgui_widgets.cpp
-    ${MTCAD_IMGUI_DIR}/backends/imgui_impl_vulkan.cpp
-    ${MTCAD_IMGUI_DIR}/backends/imgui_impl_sdl3.cpp
+# ImCore. Uses the first_party/ImCore submodule.
+if(EXISTS "${CMAKE_SOURCE_DIR}/first_party/ImCore/CMakeLists.txt")
+    set(MTCAD_IMCORE_DEFAULT_DIR "${CMAKE_SOURCE_DIR}/first_party/ImCore")
+else()
+    message(FATAL_ERROR "ImCore submodule not found")
+endif()
+set(MTCAD_IMCORE_DIR "${MTCAD_IMCORE_DEFAULT_DIR}" CACHE PATH "ImCore source directory")
+
+set(IMCORE_IMGUI_DIR ${MTCAD_IMGUI_DIR} CACHE PATH "" FORCE)
+set(IMCORE_STB_DIR ${CMAKE_SOURCE_DIR}/third_party/stb CACHE PATH "" FORCE)
+set(IMCORE_SDL3_TARGET ${MTCAD_SDL3_TARGET} CACHE STRING "" FORCE)
+add_subdirectory(${MTCAD_IMCORE_DIR} ${CMAKE_BINARY_DIR}/imcore)
+
+# ImGui add-ons that are specific to MTCAD
+add_library(mtcad_imgui_extras STATIC
     ${CMAKE_SOURCE_DIR}/third_party/imguizmo/src/ImGuizmo.cpp
     ${CMAKE_SOURCE_DIR}/third_party/imgui_toggle/imgui_toggle.cpp
     ${CMAKE_SOURCE_DIR}/third_party/imgui_toggle/imgui_toggle_palette.cpp
@@ -25,18 +33,15 @@ configure_file(
     ${CMAKE_SOURCE_DIR}/gui/src//version.h
 )
 
-target_include_directories(mtcad_imgui
+target_include_directories(mtcad_imgui_extras
     PUBLIC
-        ${MTCAD_IMGUI_DIR}
-        ${MTCAD_IMGUI_DIR}/backends
         ${CMAKE_SOURCE_DIR}/third_party/imgui_toggle
         ${CMAKE_SOURCE_DIR}/third_party/imguizmo/src
 )
 
-target_link_libraries(mtcad_imgui
+target_link_libraries(mtcad_imgui_extras
     PUBLIC
-        Vulkan::Vulkan
-        ${MTCAD_SDL3_TARGET}
+        imcore_imgui
 )
 
 add_executable(mtcad
@@ -44,23 +49,17 @@ add_executable(mtcad
     src/version.cpp
     src/runtime/settings_io.cpp
     src/runtime/icon_bootstrap.cpp
-    src/runtime/vulkan_runtime.cpp
     src/tools/tool_manager.cpp
     src/tools/tools_init.cpp
     src/tools/sketch/create/line_tool.cpp
     src/tools/sketch/create/rectangle_tool.cpp
     src/tools/sketch/create/circle_tool.cpp
     src/managers/path_manager.cpp
-    src/managers/theme_manager.cpp
-    src/managers/icon_manager.cpp
-    src/managers/shortcut_manager.cpp
     src/windows/settings_window.cpp
     src/windows/extrude_window.cpp
     src/windows/tool_window.cpp
     src/windows/toolbar_window.cpp
     src/windows/viewport_window.cpp
-    src/windows/workspace_browser_window.cpp
-    src/windows/about_window.cpp
 )
 
 target_compile_definitions(mtcad
@@ -78,7 +77,8 @@ target_include_directories(mtcad
 target_link_libraries(mtcad
     PRIVATE
         mtkernel
-        mtcad_imgui
+        imcore
+        mtcad_imgui_extras
         Vulkan::Vulkan
         ${MTCAD_SDL3_TARGET}
 )

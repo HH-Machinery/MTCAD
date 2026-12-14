@@ -1,6 +1,6 @@
 #include "settings_window.h"
 
-#include "../managers/theme_manager.h"
+#include "imcore/theme_manager.h"
 
 #include <cfloat>
 #include <cstring>

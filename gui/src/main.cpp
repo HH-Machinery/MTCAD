@@ -14,15 +14,24 @@
 #include "mtkernel/kernel.h"
 
 // Managers
-#include "managers/icon_manager.h"
-#include "managers/shortcut_manager.h"
-#include "managers/theme_manager.h"
 #include "managers/path_manager.h"
+
+// ImCore
+#include "imcore/about_window.h"
+#include "imcore/application.h"
+#include "imcore/high_performance_gpu.h"
+#include "imcore/icon_manager.h"
+#include "imcore/navbar.h"
+#include "imcore/shortcut_manager.h"
+#include "imcore/theme_manager.h"
+#include "imcore/vulkan_runtime.h"
+#include "imcore/window_mode.h"
+#include "imcore/window_registry.h"
+#include "imcore/workspace_browser_window.h"
 
 // App
 #include "runtime/icon_bootstrap.h"
 #include "runtime/settings_io.h"
-#include "runtime/vulkan_runtime.h"
 
 // Windows
 #include "windows/settings_window.h"
@@ -30,8 +39,6 @@
 #include "windows/tool_window.h"
 #include "windows/toolbar_window.h"
 #include "windows/viewport_window.h"
-#include "windows/workspace_browser_window.h"
-#include "windows/about_window.h"
 
 // Tools
 #include "tools/tools_init.h"
@@ -56,10 +63,7 @@
 
 // Enable high performance GPU on Windows
 #if defined(_WIN32) && (MTCAD_PREFER_HIGH_PERFORMANCE_GPU != 0)
-extern "C" {
-__declspec(dllexport) unsigned long NvOptimusEnablement = 0x00000001;
-__declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 0x00000001;
-}
+IMCORE_PREFER_HIGH_PERFORMANCE_GPU()
 #endif
 
 static float clampf(float v, float min_v, float max_v) {
@@ -140,13 +144,6 @@ static constexpr size_t icon_slot_index(AppIcon icon) {
 }
 
 int main() {
-    auto show_fatal_error = [](const char* title, const char* details) {
-        const std::string message = (details != nullptr && details[0] != '\0')
-            ? std::string(details)
-            : std::string("No error message was provided.");
-        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, title, message.c_str(), nullptr);
-    };
-
     const std::filesystem::path settings_dir = get_settings_directory();
     const std::filesystem::path user_settings_file = settings_dir / "user_settings.ini";
     const std::filesystem::path imgui_ini_file = settings_dir / "imgui.ini";
@@ -161,88 +158,39 @@ int main() {
     mtcad::runtime::LoadUserSettingsIni(user_settings_file.string().c_str(), &applied_settings);
     mtcad::runtime::EnsureDefaultImGuiIni(settings_dir);
 
-    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
-        show_fatal_error("MTCAD startup error", SDL_GetError());
+    set_icon_color_mode(IconColorMode::TintAtDraw);
+
+    const mtcad_application_version application_version = mtcad_application_get_version();
+    const mtkernel_version kernel_version = mtkernel_get_version();
+
+    imcore::AppConfig app_config;
+    app_config.title = "MTCAD";
+    app_config.sdl_init_flags = SDL_INIT_GAMEPAD;
+    app_config.window_width = applied_settings.window_width;
+    app_config.window_height = applied_settings.window_height;
+    app_config.window_x = applied_settings.window_x;
+    app_config.window_y = applied_settings.window_y;
+    app_config.window_mode = applied_settings.window_fullscreen
+        ? static_cast<int>(imcore::WindowMode::Fullscreen)
+        : static_cast<int>(imcore::WindowMode::Windowed);
+    app_config.window_icon_path = (app_data_directory / "icons" / "mtcad.png").string();
+    app_config.imgui_ini_path = imgui_ini_file.string();
+    app_config.vsync_enabled = false;
+    app_config.vulkan_app_info.application_name = "MTCAD";
+    app_config.vulkan_app_info.application_version = VK_MAKE_VERSION(application_version.major, application_version.minor, application_version.patch);
+    app_config.vulkan_app_info.engine_name = "MTKernel";
+    app_config.vulkan_app_info.engine_version = VK_MAKE_API_VERSION(0, kernel_version.major, kernel_version.minor, kernel_version.patch);
+    app_config.on_imgui_context_created = [&applied_settings]() {
+        apply_imgui_theme(applied_settings.theme_index);
+    };
+
+    imcore::Application app;
+    if (!app.Init(app_config)) {
         return 1;
     }
-
-    const SDL_WindowFlags window_flags = SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE;
-    SDL_Window* window = SDL_CreateWindow("MTCAD", applied_settings.window_width, applied_settings.window_height, window_flags);
-    if (window == nullptr) {
-        show_fatal_error("MTCAD startup error", SDL_GetError());
-        SDL_Quit();
-        return 1;
-    }
-
-    SDL_SetWindowPosition(window, applied_settings.window_x, applied_settings.window_y);
-    if (applied_settings.window_fullscreen) {
-        SDL_SetWindowFullscreen(window, true);
-    }
-    mtcad::runtime::TrySetSdlWindowIcon(window);
-
-    ImVector<const char*> instance_extensions;
-    uint32_t sdl_extensions_count = 0;
-    const char* const* sdl_extensions = SDL_Vulkan_GetInstanceExtensions(&sdl_extensions_count);
-    if (sdl_extensions == nullptr || sdl_extensions_count == 0) {
-        show_fatal_error("MTCAD startup error", "Failed to query SDL Vulkan instance extensions.");
-        SDL_DestroyWindow(window);
-        SDL_Quit();
-        return 1;
-    }
-    for (uint32_t n = 0; n < sdl_extensions_count; n++) {
-        instance_extensions.push_back(sdl_extensions[n]);
-    }
-
-    mtcad::runtime::SetupVulkan(instance_extensions);
-
-    VkSurfaceKHR surface = VK_NULL_HANDLE;
-    if (!mtcad::runtime::CreateWindowSurface(window, &surface)) {
-        show_fatal_error("MTCAD startup error", "Failed to create Vulkan surface.");
-        SDL_DestroyWindow(window);
-        mtcad::runtime::CleanupVulkan();
-        SDL_Quit();
-        return 1;
-    }
-
-    int width = 0;
-    int height = 0;
-    SDL_GetWindowSizeInPixels(window, &width, &height);
-    ImGui_ImplVulkanH_Window* wd = mtcad::runtime::GetMainWindowData();
-    mtcad::runtime::SetupVulkanWindow(wd, surface, width, height);
-    SDL_ShowWindow(window);
-
-    IMGUI_CHECKVERSION();
-    ImGui::CreateContext();
+    SDL_Window* window = app.GetWindow();
     ImGuiIO& io = ImGui::GetIO();
-    static std::string imgui_ini_path = imgui_ini_file.string();
-    io.IniFilename = imgui_ini_path.c_str();
-
-    io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
-    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
-    io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
-
-    apply_imgui_theme(applied_settings.theme_index);
-
-    ImGui_ImplSDL3_InitForVulkan(window);
-
-    ImGui_ImplVulkan_InitInfo init_info = {};
-    init_info.Instance = mtcad::runtime::GetInstance();
-    init_info.PhysicalDevice = mtcad::runtime::GetPhysicalDevice();
-    init_info.Device = mtcad::runtime::GetDevice();
-    init_info.QueueFamily = mtcad::runtime::GetQueueFamily();
-    init_info.Queue = mtcad::runtime::GetQueue();
-    init_info.PipelineCache = mtcad::runtime::GetPipelineCache();
-    init_info.DescriptorPool = mtcad::runtime::GetDescriptorPool();
-    init_info.MinImageCount = mtcad::runtime::GetMinImageCount();
-    init_info.ImageCount = wd->ImageCount;
-    init_info.Allocator = mtcad::runtime::GetAllocator();
-    init_info.ApiVersion = VK_API_VERSION_1_1;
-    init_info.MinAllocationSize = 1024 * 1024;
-    init_info.PipelineInfoMain.RenderPass = wd->RenderPass;
-    init_info.PipelineInfoMain.Subpass = 0;
-    init_info.PipelineInfoMain.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
-    init_info.CheckVkResultFn = mtcad::runtime::CheckVkResult;
-    ImGui_ImplVulkan_Init(&init_info);
+    app.SetClearColor(ImVec4(0.10f, 0.11f, 0.13f, 1.0f));
 
     ImVec4 selected_theme_icon_tint;
     if (get_theme_icon_tint(applied_settings.theme_index, &selected_theme_icon_tint)) {
@@ -292,18 +240,9 @@ int main() {
     for (IconSlot& slot : icons) {
         slot.path = mtcad::runtime::ResolveIconPath(slot.name);
         if (!slot.path.empty()) {
-            slot.loaded = load_icon_texture_from_file(
-                slot.path.c_str(),
-                mtcad::runtime::GetPhysicalDevice(),
-                mtcad::runtime::GetDevice(),
-                mtcad::runtime::GetQueueFamily(),
-                mtcad::runtime::GetQueue(),
-                mtcad::runtime::GetAllocator(),
-                &slot.texture);
+            slot.loaded = app.LoadIconTexture(slot.path.c_str(), &slot.texture);
         }
     }
-
-    ImVec4 clear_color(0.10f, 0.11f, 0.13f, 1.0f);
 
     mtcad::InitializeTools();
 
@@ -312,6 +251,11 @@ int main() {
     ViewportWindow viewport_window;
     SettingsWindow settings_window;
     AboutWindow about_window;
+    imcore::Navbar navbar;
+    about_window.SetVersionLines({
+        {"Application", std::to_string(application_version.major) + "." + std::to_string(application_version.minor) + "." + std::to_string(application_version.patch)},
+        {"Kernel", std::to_string(kernel_version.major) + "." + std::to_string(kernel_version.minor) + "." + std::to_string(kernel_version.patch)},
+    });
     mtcad::SketchPaletteWindow tool_window;
     mtcad::ExtrudePaletteWindow extrude_window;
 
@@ -378,20 +322,24 @@ int main() {
     int current_icon_theme_index = clamp_theme_index(applied_settings.theme_index);
     bool was_settings_window_open = false;
 
-    using WindowRenderer = std::function<void(const ImGuiIO&)>;
-    std::vector<WindowRenderer> window_renderers;
-    window_renderers.emplace_back([&workspace_browser_window](const ImGuiIO& frame_io) {
+    imcore::WindowRegistry window_registry;
+    window_registry.AddRenderer([&workspace_browser_window](const ImGuiIO& frame_io) {
         workspace_browser_window.Render(frame_io);
     });
-    window_renderers.emplace_back([&toolbar_window](const ImGuiIO& frame_io) {
+    window_registry.AddRenderer([&toolbar_window](const ImGuiIO& frame_io) {
         toolbar_window.Render(frame_io);
     });
-    window_renderers.emplace_back([&viewport_window](const ImGuiIO& frame_io) {
+    window_registry.AddRenderer([&viewport_window](const ImGuiIO& frame_io) {
         viewport_window.Render(frame_io);
     });
-    window_renderers.emplace_back([&about_window, window](const ImGuiIO&) {
+    window_registry.AddRenderer([&about_window, window](const ImGuiIO&) {
         about_window.Render(window);
     });
+
+    window_registry.AddWindow("General", "", "Workspace Browser", workspace_browser_window);
+    window_registry.AddWindow("Modeling windows", "Modeling Panels", "Viewport", viewport_window);
+    window_registry.AddWindow("Modeling windows", "Modeling Panels", "Toolbar", toolbar_window);
+    window_registry.AddCloseAllAction("Helper windows/tools", "Close All Panels");
 
     bool show_settings_window = false;
     bool shortcut_new_was_down = false;
@@ -409,33 +357,7 @@ int main() {
     bool shortcut_rectangle_was_down = false;
     bool shortcut_circle_was_down = false;
 
-    bool done = false;
-    bool showed_vulkan_fatal_message = false;
-    while (!done) {
-        SDL_Event event;
-        while (SDL_PollEvent(&event)) {
-            ImGui_ImplSDL3_ProcessEvent(&event);
-            if (event.type == SDL_EVENT_QUIT) {
-                done = true;
-            }
-            if (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && event.window.windowID == SDL_GetWindowID(window)) {
-                done = true;
-            }
-        }
-
-        if (SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED) {
-            SDL_Delay(10);
-            continue;
-        }
-
-        int fb_width = 0;
-        int fb_height = 0;
-        SDL_GetWindowSizeInPixels(window, &fb_width, &fb_height);
-        mtcad::runtime::RebuildSwapchainIfNeeded(wd, fb_width, fb_height);
-
-        ImGui_ImplVulkan_NewFrame();
-        ImGui_ImplSDL3_NewFrame();
-        ImGui::NewFrame();
+    while (app.BeginFrame()) {
         io.FontGlobalScale = ui_text_scale;
 
         const bool shortcut_capture_active = settings_window.IsCapturingShortcut();
@@ -504,217 +426,22 @@ int main() {
         bool trigger_undo_action = shortcut_undo_pressed;
         bool trigger_redo_action = shortcut_redo_pressed;
 
-        const ImGuiViewport* main_viewport = ImGui::GetMainViewport();
-        const ImVec2 navbar_button_padding(4.0f, 3.0f);
-        const float requested_icon_size = 16.0f * ui_icon_scale;
+        imcore::NavbarStyle navbar_style;
+        navbar_style.layout = imcore::NavbarStyle::Layout::Buttons;
+        navbar_style.use_icons = use_icons_in_navbar;
+        navbar_style.icon_scale = ui_icon_scale;
 
-        const float default_menu_button_height = ImGui::GetFrameHeight();
-        float scaled_menu_button_height = requested_icon_size + navbar_button_padding.y * 2.0f;
-        if (scaled_menu_button_height < default_menu_button_height) {
-            scaled_menu_button_height = default_menu_button_height;
-        }
-        if (scaled_menu_button_height < 18.0f) {
-            scaled_menu_button_height = 18.0f;
-        }
+        auto navbar_icon = [&](AppIcon icon) -> ImTextureID {
+            const IconSlot& slot = icon_slot(icon);
+            return (slot.loaded && slot.texture.descriptor_set != VK_NULL_HANDLE) ? (ImTextureID)slot.texture.descriptor_set : (ImTextureID)0;
+        };
 
-        ImGui::SetNextWindowPos(main_viewport->WorkPos);
-        ImGui::SetNextWindowSize(main_viewport->WorkSize);
-        ImGui::SetNextWindowViewport(main_viewport->ID);
+        imcore::DrawMainDockspace("MTCAD Workspace", "MTCAD_Dockspace");
 
-        const ImGuiStyle& style = ImGui::GetStyle();
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(style.WindowPadding.x, style.WindowPadding.y));
-        ImGuiWindowFlags host_flags = ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse;
-        host_flags |= ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoNavFocus;
-        ImGui::Begin("MTCAD Workspace", nullptr, host_flags);
-        ImGuiID dockspace_id = ImGui::GetID("MTCAD_Dockspace");
-        ImGui::DockSpace(dockspace_id, ImVec2(0.0f, 0.0f), ImGuiDockNodeFlags_None);
-        ImGui::End();
-        ImGui::PopStyleVar();
-
-        float menu_bar_frame_padding_y = (scaled_menu_button_height - ImGui::GetFontSize()) * 0.5f;
-        if (menu_bar_frame_padding_y < style.FramePadding.y) {
-            menu_bar_frame_padding_y = style.FramePadding.y;
-        }
-        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(style.FramePadding.x, menu_bar_frame_padding_y));
-
-        if (ImGui::BeginMainMenuBar())
+        if (navbar.Begin(navbar_style))
         {
-            // Global Navbar button variables
-            const ImVec2 button_padding = navbar_button_padding;
-            const ImVec2 dropdown_button_padding(button_padding.x + 3.0f, button_padding.y);
-            float button_height = ImGui::GetFrameHeight();
-            const float min_scaled_button_height = requested_icon_size + button_padding.y * 2.0f;
-            if (button_height < min_scaled_button_height) {
-                button_height = min_scaled_button_height;
-            }
-            if (button_height < 18.0f) {
-                button_height = 18.0f;
-            }
-
-            const float max_icon_size = button_height - button_padding.y * 2.0f;
-            float save_icon_size = requested_icon_size;
-            if (save_icon_size > max_icon_size) {
-                save_icon_size = max_icon_size;
-            }
-            if (save_icon_size < 12.0f) {
-                save_icon_size = 12.0f;
-            }
-
-            const float dropdown_arrow_scale = 0.15f;
-            const float dropdown_arrow_min_size = 3.0f;
-
-            auto compute_dropdown_arrow_slot_width = [&](float icon_size) {
-                const float min_arrow_slot = 5.0f;
-                const float icon_based_arrow_slot = icon_size * 0.375f;
-                return (icon_based_arrow_slot > min_arrow_slot) ? icon_based_arrow_slot : min_arrow_slot;
-            };
-
-            auto compute_dropdown_icon_button_width = [&](float icon_size) {
-                return icon_size + dropdown_button_padding.x * 2.0f + compute_dropdown_arrow_slot_width(icon_size);
-            };
-
-            auto draw_dropdown_arrow = [&]() {
-                const ImVec2 item_min = ImGui::GetItemRectMin();
-                const ImVec2 item_max = ImGui::GetItemRectMax();
-                const float item_height = item_max.y - item_min.y;
-                float arrow_size = item_height * dropdown_arrow_scale;
-                if (arrow_size < dropdown_arrow_min_size) {
-                    arrow_size = dropdown_arrow_min_size;
-                }
-                const float right_gutter = ImGui::GetStyle().FramePadding.x * 0.55f;
-                const float arrow_cx = item_max.x - right_gutter - arrow_size;
-                const float arrow_cy = item_min.y + item_height * 0.5f + 0.5f;
-                ImGui::GetWindowDrawList()->AddTriangleFilled(
-                    ImVec2(arrow_cx - arrow_size, arrow_cy - arrow_size * 0.6f),
-                    ImVec2(arrow_cx + arrow_size, arrow_cy - arrow_size * 0.6f),
-                    ImVec2(arrow_cx, arrow_cy + arrow_size * 0.7f),
-                    ImGui::GetColorU32(ImGuiCol_Text));
-            };
-
-            auto render_dropdown_icon_button = [&](const char* id, ImTextureID texture, float icon_size, const char* tooltip) {
-                ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, dropdown_button_padding);
-                const float arrow_slot_width = compute_dropdown_arrow_slot_width(icon_size);
-                const float dropdown_button_width = compute_dropdown_icon_button_width(icon_size);
-                const bool clicked = ImGui::Button(id, ImVec2(dropdown_button_width, button_height));
-
-                const ImVec2 item_min = ImGui::GetItemRectMin();
-                const ImVec2 item_max = ImGui::GetItemRectMax();
-                const float item_height = item_max.y - item_min.y;
-                float arrow_size = item_height * dropdown_arrow_scale;
-                if (arrow_size < dropdown_arrow_min_size) {
-                    arrow_size = dropdown_arrow_min_size;
-                }
-
-                const float right_gutter = ImGui::GetStyle().FramePadding.x * 0.55f;
-                const float arrow_center_x = item_max.x - right_gutter - arrow_size;
-                const float arrow_left_x = arrow_center_x - arrow_size;
-                const float icon_area_min_x = item_min.x + dropdown_button_padding.x;
-                const float icon_area_max_x = item_max.x - dropdown_button_padding.x - arrow_slot_width;
-                float draw_icon_size = icon_size;
-                const float icon_area_width = icon_area_max_x - icon_area_min_x;
-                if (icon_area_width < draw_icon_size) {
-                    draw_icon_size = icon_area_width;
-                }
-                const float max_icon_height = item_height - dropdown_button_padding.y * 2.0f;
-                if (draw_icon_size > max_icon_height) {
-                    draw_icon_size = max_icon_height;
-                }
-                if (draw_icon_size < 10.0f) {
-                    draw_icon_size = 10.0f;
-                }
-                float icon_x = icon_area_min_x;
-                if (icon_area_max_x > icon_area_min_x) {
-                    if (icon_area_width > draw_icon_size) {
-                        icon_x = icon_area_min_x + (icon_area_width - draw_icon_size) * 0.5f;
-                    }
-                }
-                const float icon_y = item_min.y + (item_height - draw_icon_size) * 0.5f;
-
-                ImGui::GetWindowDrawList()->AddImage(
-                    texture,
-                    ImVec2(icon_x, icon_y),
-                    ImVec2(icon_x + draw_icon_size, icon_y + draw_icon_size),
-                    ImVec2(0.0f, 0.0f),
-                    ImVec2(1.0f, 1.0f),
-                    ImGui::GetColorU32(get_icon_tint()));
-
-                draw_dropdown_arrow();
-                ImGui::PopStyleVar();
-
-                if (ImGui::IsItemHovered()) {
-                    ImGui::SetTooltip("%s", tooltip);
-                }
-                return clicked;
-            };
-
-            auto render_icon_button = [&](const char* id, ImTextureID texture, float icon_size, const ImVec2& frame_padding, const char* tooltip) {
-                ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, frame_padding);
-                const float button_width = icon_size + frame_padding.x * 2.0f;
-                const bool clicked = ImGui::Button(id, ImVec2(button_width, button_height));
-
-                const ImVec2 item_min = ImGui::GetItemRectMin();
-                const ImVec2 item_max = ImGui::GetItemRectMax();
-                const float item_height = item_max.y - item_min.y;
-                float draw_icon_size = icon_size;
-                const float max_icon_height = item_height - frame_padding.y * 2.0f;
-                if (draw_icon_size > max_icon_height) {
-                    draw_icon_size = max_icon_height;
-                }
-                if (draw_icon_size < 10.0f) {
-                    draw_icon_size = 10.0f;
-                }
-
-                const float icon_x = item_min.x + (button_width - draw_icon_size) * 0.5f;
-                const float icon_y = item_min.y + (item_height - draw_icon_size) * 0.5f;
-                ImGui::GetWindowDrawList()->AddImage(
-                    texture,
-                    ImVec2(icon_x, icon_y),
-                    ImVec2(icon_x + draw_icon_size, icon_y + draw_icon_size),
-                    ImVec2(0.0f, 0.0f),
-                    ImVec2(1.0f, 1.0f),
-                    ImGui::GetColorU32(get_icon_tint()));
-
-                ImGui::PopStyleVar();
-                if (ImGui::IsItemHovered()) {
-                    ImGui::SetTooltip("%s", tooltip);
-                }
-                return clicked;
-            };
-
-            // File button
-            float file_icon_size = requested_icon_size;
-            if (file_icon_size > max_icon_size) {
-                file_icon_size = max_icon_size;
-            }
-            if (file_icon_size < 12.0f) {
-                file_icon_size = 12.0f;
-            }
-
-            const char* file_fallback_label = "File";
-            const IconSlot& file_icon = icon_slot(AppIcon::File);
-            const bool has_file_icon = file_icon.loaded && file_icon.texture.descriptor_set != VK_NULL_HANDLE;
-            bool open_file_popup = trigger_new_action || trigger_open_action || trigger_save_action;
-
-            if (has_file_icon && use_icons_in_navbar) {
-                if (render_dropdown_icon_button("##file_icon", (ImTextureID)file_icon.texture.descriptor_set, file_icon_size, "File")) {
-                    open_file_popup = true;
-                }
-            } else {
-                ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, dropdown_button_padding);
-                if (ImGui::Button(file_fallback_label, ImVec2(0.0f, button_height))) {
-                    open_file_popup = true;
-                }
-                draw_dropdown_arrow();
-                ImGui::PopStyleVar();
-                if (ImGui::IsItemHovered()) {
-                    ImGui::SetTooltip("File");
-                }
-            }
-
-            if (open_file_popup) {
-                ImGui::OpenPopup("FilePopup");
-            }
-            if (ImGui::BeginPopup("FilePopup")) {
+            const bool open_file_popup = trigger_new_action || trigger_open_action || trigger_save_action;
+            if (navbar.BeginDropdown({.id = "file", .label = "File", .icon = navbar_icon(AppIcon::File), .open_requested = open_file_popup})) {
                 if (ImGui::MenuItem("New", shortcut_new_label.c_str()) || trigger_new_action) {
                     //create_new_show();
                     trigger_new_action = false;
@@ -730,273 +457,53 @@ int main() {
                 if (ImGui::MenuItem("Save As...")) {
                     //request_save_show_as_dialog(false);
                 }
-                ImGui::EndPopup();
+                navbar.EndDropdown();
             }
 
-            // Panel button
-            float panel_icon_size = requested_icon_size;
-            if (panel_icon_size > max_icon_size) {
-                panel_icon_size = max_icon_size;
-            }
-            if (panel_icon_size < 12.0f) {
-                panel_icon_size = 12.0f;
+            if (navbar.BeginDropdown({.id = "panel", .label = "Panel", .icon = navbar_icon(AppIcon::Panel)})) {
+                window_registry.DrawMenuContents();
+                navbar.EndDropdown();
             }
 
-            const char* panel_fallback_label = "Panel";
-            const IconSlot& panel_icon = icon_slot(AppIcon::Panel);
-            const bool has_panel_icon = panel_icon.loaded && panel_icon.texture.descriptor_set != VK_NULL_HANDLE;
-            bool open_panel_popup = false;
-
-            if (has_panel_icon && use_icons_in_navbar) {
-                if (render_dropdown_icon_button("##panel_icon", (ImTextureID)panel_icon.texture.descriptor_set, panel_icon_size, "Panel")) {
-                    open_panel_popup = true;
-                }
-            } else {
-                ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, dropdown_button_padding);
-                if (ImGui::Button(panel_fallback_label, ImVec2(0.0f, button_height))) {
-                    open_panel_popup = true;
-                }
-                draw_dropdown_arrow();
-                ImGui::PopStyleVar();
-                if (ImGui::IsItemHovered()) {
-                    ImGui::SetTooltip("Panel");
-                }
+            if (navbar.Button({.id = "save", .label = "Save", .icon = navbar_icon(AppIcon::Save)})) {
+                // Do save stuff here
             }
 
-            if (open_panel_popup) {
-                ImGui::OpenPopup("PanelPopup");
-            }
-            if (ImGui::BeginPopup("PanelPopup")) {
-                ImGui::Separator();
-                ImGui::TextUnformatted("General:");
-                ImGui::Separator();
-                if (ImGui::MenuItem("Workspace Browser", nullptr, workspace_browser_window.IsOpen())) {
-                    workspace_browser_window.SetOpen(!workspace_browser_window.IsOpen());
-                }
-                ImGui::Separator();
-                ImGui::TextUnformatted("Modeling windows:");
-                ImGui::Separator();
-                if (ImGui::BeginMenu("Modeling Panels")) {
-                    if (ImGui::MenuItem("Viewport", nullptr, viewport_window.IsOpen())) {
-                        viewport_window.SetOpen(!viewport_window.IsOpen());
-                    }
-                    if (ImGui::MenuItem("Toolbar", nullptr, toolbar_window.IsOpen())) {
-                        toolbar_window.SetOpen(!toolbar_window.IsOpen());
-                    }
-                    ImGui::EndMenu();
-                }
-                ImGui::Separator();
-                ImGui::TextUnformatted("Helper windows/tools:");
-                ImGui::Separator();
-                if (ImGui::MenuItem("Close All Panels")) {
-                    workspace_browser_window.SetOpen(false);
-                    viewport_window.SetOpen(false);
-                    toolbar_window.SetOpen(false);
-                }
-                ImGui::EndPopup();
-            }
-
-            // Save button
-            const char* save_fallback_label = "Save";
-            const IconSlot& save_icon = icon_slot(AppIcon::Save);
-            const bool has_save_icon = save_icon.loaded && save_icon.texture.descriptor_set != VK_NULL_HANDLE;
-
-            if (has_save_icon && use_icons_in_navbar) {
-                if (render_icon_button("##save_icon", (ImTextureID)save_icon.texture.descriptor_set, save_icon_size, button_padding, "Save")) {
-                    // Do save stuff here
-                }
-            } else {
-                ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, button_padding);
-                if (ImGui::Button(save_fallback_label, ImVec2(0.0f, button_height))) {
-                    // Do save stuff here
-                }
-                ImGui::PopStyleVar();
-                if (ImGui::IsItemHovered()) {
-                    ImGui::SetTooltip("Save");
-                }
-            }
-
-            // Undo button
-            float undo_icon_size = requested_icon_size;
-            if (undo_icon_size > max_icon_size) {
-                undo_icon_size = max_icon_size;
-            }
-            if (undo_icon_size < 12.0f) {
-                undo_icon_size = 12.0f;
-            }
-
-            const char* undo_fallback_label = "Undo";
-            const IconSlot& Undo_icon = icon_slot(AppIcon::Undo);
-            const bool has_Undo_icon = Undo_icon.loaded && Undo_icon.texture.descriptor_set != VK_NULL_HANDLE;
-            bool open_undo_popup = false;
-
-            if (has_Undo_icon && use_icons_in_navbar) {
-                if (render_dropdown_icon_button("##undo_icon", (ImTextureID)Undo_icon.texture.descriptor_set, undo_icon_size, "Undo")) {
-                    open_undo_popup = true;
-                }
-            } else {
-                ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, dropdown_button_padding);
-                if (ImGui::Button(undo_fallback_label, ImVec2(0.0f, button_height))) {
-                    open_undo_popup = true;
-                }
-                draw_dropdown_arrow();
-                ImGui::PopStyleVar();
-                if (ImGui::IsItemHovered()) {
-                    ImGui::SetTooltip("Undo");
-                }
-            }
-
-            if (open_undo_popup) {
-                ImGui::OpenPopup("UndoPopup");
-            }
-            if (trigger_undo_action) {
-                ImGui::OpenPopup("UndoPopup");
-                trigger_undo_action = false;
-            }
-            if (ImGui::BeginPopup("UndoPopup")) {
+            const bool open_undo_popup = trigger_undo_action;
+            trigger_undo_action = false;
+            if (navbar.BeginDropdown({.id = "undo", .label = "Undo", .icon = navbar_icon(AppIcon::Undo), .open_requested = open_undo_popup})) {
                 if (ImGui::MenuItem("Undo", shortcut_undo_label.c_str())) {
                     // TODO: route to undo command stack.
                 }
                 ImGui::Separator();
                 ImGui::MenuItem("No actions in history", nullptr, false, false);
-                ImGui::EndPopup();
+                navbar.EndDropdown();
             }
 
-            // Redo button
-            float redo_icon_size = requested_icon_size;
-            if (redo_icon_size > max_icon_size) {
-                redo_icon_size = max_icon_size;
-            }
-            if (redo_icon_size < 12.0f) {
-                redo_icon_size = 12.0f;
-            }
-
-            const char* redo_fallback_label = "Redo";
-            const IconSlot& redo_icon = icon_slot(AppIcon::Redo);
-            const bool has_redo_icon = redo_icon.loaded && redo_icon.texture.descriptor_set != VK_NULL_HANDLE;
-            bool open_redo_popup = false;
-
-            if (has_redo_icon && use_icons_in_navbar) {
-                if (render_dropdown_icon_button("##redo_icon", (ImTextureID)redo_icon.texture.descriptor_set, redo_icon_size, "Redo")) {
-                    open_redo_popup = true;
-                }
-            } else {
-                ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, dropdown_button_padding);
-                if (ImGui::Button(redo_fallback_label, ImVec2(0.0f, button_height))) {
-                    open_redo_popup = true;
-                }
-                draw_dropdown_arrow();
-                ImGui::PopStyleVar();
-                if (ImGui::IsItemHovered()) {
-                    ImGui::SetTooltip("Redo");
-                }
-            }
-
-            if (open_redo_popup) {
-                ImGui::OpenPopup("RedoPopup");
-            }
-            if (trigger_redo_action) {
-                ImGui::OpenPopup("RedoPopup");
-                trigger_redo_action = false;
-            }
-            if (ImGui::BeginPopup("RedoPopup")) {
+            const bool open_redo_popup = trigger_redo_action;
+            trigger_redo_action = false;
+            if (navbar.BeginDropdown({.id = "redo", .label = "Redo", .icon = navbar_icon(AppIcon::Redo), .open_requested = open_redo_popup})) {
                 if (ImGui::MenuItem("Redo", shortcut_redo_label.c_str())) {
                     // TODO: route to redo command stack.
                 }
                 ImGui::Separator();
                 ImGui::MenuItem("No actions in history", nullptr, false, false);
-                ImGui::EndPopup();
+                navbar.EndDropdown();
             }
 
-            // Right window padding
-
-            // Settings button padding and sizing
-            float settings_icon_size = requested_icon_size;
-            if (settings_icon_size > max_icon_size) {
-                settings_icon_size = max_icon_size;
-            }
-            if (settings_icon_size < 12.0f) {
-                settings_icon_size = 12.0f;
+            // Right-aligned items are submitted from the right edge inwards.
+            if (navbar.Button({.id = "settings", .label = "Cfg", .tooltip = "Settings", .icon = navbar_icon(AppIcon::Settings), .align_right = true})) {
+                show_settings_window = true;
             }
 
-            const char* settings_fallback_label = "Cfg";
-            const float fallback_width = ImGui::CalcTextSize(settings_fallback_label).x + button_padding.x * 2.0f;
-            const float settings_icon_button_width = settings_icon_size + button_padding.x * 2.0f;
-            const IconSlot& settings_icon = icon_slot(AppIcon::Settings);
-            const bool has_settings_icon = settings_icon.loaded && settings_icon.texture.descriptor_set != VK_NULL_HANDLE;
-            const float settings_button_width = has_settings_icon ? settings_icon_button_width : fallback_width;
-            const float settings_right_padding = ImGui::GetStyle().FramePadding.x;
-            const float settings_x = ImGui::GetWindowContentRegionMax().x - settings_button_width - settings_right_padding;
-
-            // Help button padding and sizing
-            const ImVec2 help_button_padding = dropdown_button_padding;
-            float help_button_height = button_height;
-            const float help_max_icon_size = help_button_height - help_button_padding.y * 2.0f;
-            float help_icon_size = requested_icon_size;
-            if (help_icon_size > help_max_icon_size) {
-                help_icon_size = help_max_icon_size;
-            }
-            if (help_icon_size < 12.0f) {
-                help_icon_size = 12.0f;
-            }
-
-            const char* help_fallback_label = "Help";
-            const IconSlot& help_icon = icon_slot(AppIcon::Help);
-            const bool has_help_icon = help_icon.loaded && help_icon.texture.descriptor_set != VK_NULL_HANDLE;
-            const float help_button_width = has_help_icon
-                ? compute_dropdown_icon_button_width(help_icon_size)
-                : ImGui::CalcTextSize(help_fallback_label).x + help_button_padding.x * 2.0f;
-            const float help_right_padding = ImGui::GetStyle().FramePadding.x;
-            const float help_x = settings_x - help_button_width - help_right_padding;
-            bool open_help_popup = false;
-            ImGui::SetCursorPosX(help_x);
-
-            // Help button
-            if (has_help_icon && use_icons_in_navbar) {
-                if (render_dropdown_icon_button("##help_icon", (ImTextureID)help_icon.texture.descriptor_set, help_icon_size, "Help")) {
-                    open_help_popup = true;
-                }
-            } else {
-                ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, help_button_padding);
-                if (ImGui::Button(help_fallback_label, ImVec2(0.0f, help_button_height))) {
-                    open_help_popup = true;
-                }
-                draw_dropdown_arrow();
-                ImGui::PopStyleVar();
-                if (ImGui::IsItemHovered()) {
-                    ImGui::SetTooltip("Help");
-                }
-            }
-
-            if (open_help_popup) {
-                ImGui::OpenPopup("HelpButtonPopup");
-            }
-            if (ImGui::BeginPopup("HelpButtonPopup")) {
+            if (navbar.BeginDropdown({.id = "help", .label = "Help", .icon = navbar_icon(AppIcon::Help), .align_right = true})) {
                 if (ImGui::MenuItem("About", shortcut_about_label.c_str()) || shortcut_about_pressed) {
                     about_window.SetOpen(true);
                 }
-                ImGui::EndPopup();
+                navbar.EndDropdown();
             }
-
-            // Settings button
-            ImGui::SetCursorPosX(settings_x);
-            if (has_settings_icon && use_icons_in_navbar) {
-                if (render_icon_button("##settings_icon", (ImTextureID)settings_icon.texture.descriptor_set, settings_icon_size, button_padding, "Settings")) {
-                    show_settings_window = true;
-                }
-            } else {
-                ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, button_padding);
-                if (ImGui::Button(settings_fallback_label, ImVec2(0.0f, button_height))) {
-                    show_settings_window = true;
-                }
-                ImGui::PopStyleVar();
-                if (ImGui::IsItemHovered()) {
-                    ImGui::SetTooltip("Settings");
-                }
-            }
-            ImGui::EndMainMenuBar();
+            navbar.End();
         }
-        ImGui::PopStyleVar();
 
         if (show_settings_window && !was_settings_window_open) {
             pending_settings = applied_settings;
@@ -1068,9 +575,7 @@ int main() {
 
         toolbar_window.SetIconScale(ui_icon_scale);
 
-        for (const WindowRenderer& render_window : window_renderers) {
-            render_window(io);
-        }
+        window_registry.RenderAll(io);
 
         if (toolbar_window.ConsumeBeginSketchRequest()) {
             viewport_window.SetAwaitingSketchPlaneSelection(true);
@@ -1208,63 +713,26 @@ int main() {
             }
         }
 
-        ImGui::Render();
-        ImDrawData* draw_data = ImGui::GetDrawData();
-        const bool is_minimized = (draw_data->DisplaySize.x <= 0.0f || draw_data->DisplaySize.y <= 0.0f);
-        wd->ClearValue.color.float32[0] = clear_color.x * clear_color.w;
-        wd->ClearValue.color.float32[1] = clear_color.y * clear_color.w;
-        wd->ClearValue.color.float32[2] = clear_color.z * clear_color.w;
-        wd->ClearValue.color.float32[3] = clear_color.w;
-        if (!is_minimized) {
-            mtcad::runtime::FrameRender(wd, draw_data);
-            mtcad::runtime::FramePresent(wd);
-        }
-
-        if (mtcad::runtime::IsVulkanFatal() && !showed_vulkan_fatal_message) {
-            const VkResult last_error = mtcad::runtime::GetVulkanLastError();
-            const std::string fatal_msg = std::string("Vulkan fatal error: ") + mtcad::runtime::VkResultName(last_error) +
-                " (" + std::to_string((int)last_error) + ")";
-            show_fatal_error("MTCAD Vulkan error", fatal_msg.c_str());
-            showed_vulkan_fatal_message = true;
-            done = true;
-        }
+        app.EndFrame();
     }
 
-    int saved_window_x = 0;
-    int saved_window_y = 0;
-    int saved_window_w = 0;
-    int saved_window_h = 0;
-    SDL_GetWindowPosition(window, &saved_window_x, &saved_window_y);
-    SDL_GetWindowSize(window, &saved_window_w, &saved_window_h);
-    applied_settings.window_x = saved_window_x;
-    applied_settings.window_y = saved_window_y;
-    if (saved_window_w >= 640) {
-        applied_settings.window_width = saved_window_w;
+    const imcore::WindowState window_state = app.GetWindowState();
+    applied_settings.window_x = window_state.x;
+    applied_settings.window_y = window_state.y;
+    if (window_state.width >= 640) {
+        applied_settings.window_width = window_state.width;
     }
-    if (saved_window_h >= 480) {
-        applied_settings.window_height = saved_window_h;
+    if (window_state.height >= 480) {
+        applied_settings.window_height = window_state.height;
     }
-    applied_settings.window_fullscreen = (SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN) != 0;
+    applied_settings.window_fullscreen = (window_state.mode == static_cast<int>(imcore::WindowMode::Fullscreen));
     mtcad::runtime::SaveUserSettingsIni(user_settings_file.string().c_str(), applied_settings);
 
-    VkResult err = vkDeviceWaitIdle(mtcad::runtime::GetDevice());
-    if (err != VK_SUCCESS && err != VK_ERROR_DEVICE_LOST) {
-        mtcad::runtime::CheckVkResult(err);
-    }
-
+    app.WaitIdle();
     for (IconSlot& slot : icons) {
-        destroy_icon_texture(mtcad::runtime::GetDevice(), mtcad::runtime::GetAllocator(), &slot.texture);
+        app.DestroyIconTexture(&slot.texture);
     }
 
-
-    ImGui_ImplVulkan_Shutdown();
-    ImGui_ImplSDL3_Shutdown();
-    ImGui::DestroyContext();
-
-    mtcad::runtime::CleanupVulkanWindow(wd);
-    mtcad::runtime::CleanupVulkan();
-
-    SDL_DestroyWindow(window);
-    SDL_Quit();
+    app.Shutdown();
     return 0;
 }

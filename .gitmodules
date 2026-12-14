@@ -20,3 +20,6 @@
 [submodule "third_party/imguizmo"]
 	path = third_party/imguizmo
 	url = https://github.com/CedricGuillemet/ImGuizmo
+[submodule "first_party/ImCore"]
+	path = first_party/ImCore
+	url = https://github.com/HH-Machinery/ImCore
